@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Terrywu0208/shardkv/internal/kv"
+	"github.com/Terrywu0208/shardkv/internal/metrics"
 	"github.com/Terrywu0208/shardkv/internal/paxos"
 )
 
@@ -35,12 +36,16 @@ type submitResp struct {
 }
 
 type Server struct {
-	node  *paxos.Node
-	store *kv.Store
-	opts  Options
-	queue chan *submitReq
-	done  chan struct{}
+	node    *paxos.Node
+	store   *kv.Store
+	opts    Options
+	queue   chan *submitReq
+	done    chan struct{}
+	metrics *metrics.Registry // optional; set via SetMetrics
 }
+
+// SetMetrics attaches a metrics registry (observability). Optional.
+func (s *Server) SetMetrics(m *metrics.Registry) { s.metrics = m }
 
 func New(node *paxos.Node, store *kv.Store, opts Options) *Server {
 	if opts.BatchMax <= 0 {
@@ -82,6 +87,10 @@ func (s *Server) batchLoop() {
 			}
 			deadline.Stop()
 		}
+		if s.metrics != nil {
+			s.metrics.Inc("shardkv_batches_total")
+			s.metrics.Add("shardkv_batched_commands_total", int64(len(batch)))
+		}
 		cmds := make([]kv.Command, len(batch))
 		for i, r := range batch {
 			cmds[i] = r.cmd
@@ -100,7 +109,13 @@ func (s *Server) batchLoop() {
 // Execute runs one command: lease-read fast path for Gets, otherwise through
 // the replicated log.
 func (s *Server) Execute(cmd kv.Command) (kv.Result, error) {
+	if s.metrics != nil {
+		s.metrics.Inc("shardkv_client_ops_total")
+	}
 	if cmd.Op == kv.OpGet && s.opts.LeaseReads && s.node.LeaseValid() {
+		if s.metrics != nil {
+			s.metrics.Inc("shardkv_lease_reads_total")
+		}
 		v, ok := s.store.GetLocal(cmd.Key)
 		return kv.Result{Value: v, Found: ok}, nil
 	}

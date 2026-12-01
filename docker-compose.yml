@@ -4,15 +4,18 @@
 services:
   node0:
     build: .
-    command: ["-id", "0", "-addr", "0.0.0.0:24001", "-peers", "node0:24001,node1:24002,node2:24003", "-data", "/data"]
+    command: ["-id", "0", "-addr", "0.0.0.0:24001", "-peers", "node0:24001,node1:24002,node2:24003", "-data", "/data", "-metrics-addr", "0.0.0.0:9100"]
+    ports: ["9100:9100"]
     volumes: ["node0-data:/data"]
   node1:
     build: .
-    command: ["-id", "1", "-addr", "0.0.0.0:24002", "-peers", "node0:24001,node1:24002,node2:24003", "-data", "/data"]
+    command: ["-id", "1", "-addr", "0.0.0.0:24002", "-peers", "node0:24001,node1:24002,node2:24003", "-data", "/data", "-metrics-addr", "0.0.0.0:9101"]
+    ports: ["9101:9101"]
     volumes: ["node1-data:/data"]
   node2:
     build: .
-    command: ["-id", "2", "-addr", "0.0.0.0:24003", "-peers", "node0:24001,node1:24002,node2:24003", "-data", "/data"]
+    command: ["-id", "2", "-addr", "0.0.0.0:24003", "-peers", "node0:24001,node1:24002,node2:24003", "-data", "/data", "-metrics-addr", "0.0.0.0:9102"]
+    ports: ["9102:9102"]
     volumes: ["node2-data:/data"]
 volumes:
   node0-data:

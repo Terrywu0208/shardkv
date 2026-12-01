@@ -41,6 +41,7 @@ func main() {
 	batchWindow := flag.Duration("batch-window", 0, "leader batching window (0 = off)")
 	leaseReads := flag.Bool("lease-reads", false, "enable lease reads")
 	zipf := flag.Bool("zipf", false, "use zipfian key distribution (hot keys)")
+	openLoopRate := flag.Int("open-loop-rate", 0, "open-loop mode: offer load at this fixed rate (ops/sec) regardless of completions; latency is measured from the intended send time, which exposes queueing that closed-loop load hides (coordinated omission). 0 = closed-loop")
 	flag.Parse()
 
 	root, err := os.MkdirTemp("", "shardkv-bench-")
@@ -75,6 +76,23 @@ func main() {
 	var latMu sync.Mutex
 	lat := make([]time.Duration, 0, *numClients**opsPerClient)
 	var errCount atomic.Int64
+	recordLat := func(d time.Duration) {
+		latMu.Lock()
+		lat = append(lat, d)
+		latMu.Unlock()
+	}
+
+	if *openLoopRate > 0 {
+		runOpenLoop(openLoopRate, numClients, opsPerClient, readRatio, keySpace, zipf, groupAddrs, groups, recordLat, &errCount)
+		sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+		fmt.Printf("config: mode=open-loop offered-rate=%d ops/sec clients(workers)=%d total-ops=%d read-ratio=%.2f keys=%d batch-window=%v lease-reads=%v zipf=%v\n",
+			*openLoopRate, *numClients, *numClients**opsPerClient, *readRatio, *keySpace, *batchWindow, *leaseReads, *zipf)
+		fmt.Printf("results: completed=%d errors=%d p50=%v p95=%v p99=%v max=%v (latency from intended send time)\n",
+			len(lat), errCount.Load(),
+			percentile(lat, 0.50), percentile(lat, 0.95), percentile(lat, 0.99), percentile(lat, 1.0))
+		return
+	}
+
 	var wg sync.WaitGroup
 	start := time.Now()
 	for ci := 0; ci < *numClients; ci++ {
@@ -124,4 +142,74 @@ func main() {
 		total, errCount.Load(), elapsed.Round(time.Millisecond),
 		float64(total)/elapsed.Seconds(),
 		percentile(lat, 0.50), percentile(lat, 0.95), percentile(lat, 0.99))
+}
+
+type openJob struct {
+	intended time.Time // scheduled send time; latency is measured from here
+	key      string
+	read     bool
+	value    string
+}
+
+// runOpenLoop offers load at a fixed rate independent of how fast the system
+// completes requests. Unlike the closed-loop mode (where a slow system
+// silently throttles its own load — the coordinated omission problem), a
+// system that cannot keep up here accumulates visible queueing delay, and
+// the reported latency includes that delay because it is measured from each
+// request's intended send time.
+func runOpenLoop(rate *int, numClients, opsPerClient *int, readRatio *float64,
+	keySpace *int, zipf *bool, groupAddrs [][]string, groups *int,
+	recordLat func(time.Duration), errCount *atomic.Int64) {
+
+	total := *numClients * *opsPerClient
+	jobs := make(chan openJob, total)
+	var wg sync.WaitGroup
+	for ci := 0; ci < *numClients; ci++ {
+		wg.Add(1)
+		go func(ci int) {
+			defer wg.Done()
+			mySC := shard.NewClient(groupAddrs, *groups, fmt.Sprintf("bench-ol-%d", ci))
+			defer mySC.Close()
+			for j := range jobs {
+				var err error
+				if j.read {
+					_, _, err = mySC.Get(j.key)
+				} else {
+					err = mySC.Put(j.key, j.value)
+				}
+				if err != nil {
+					errCount.Add(1)
+					continue
+				}
+				recordLat(time.Since(j.intended))
+			}
+		}(ci)
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	z := rand.NewZipf(rng, 1.1, 1, uint64(*keySpace-1))
+	interval := time.Second / time.Duration(*rate)
+	start := time.Now()
+	for i := 0; i < total; i++ {
+		intended := start.Add(time.Duration(i) * interval)
+		if d := time.Until(intended); d > 0 {
+			time.Sleep(d)
+		}
+		var keyIdx int
+		if *zipf {
+			keyIdx = int(z.Uint64())
+		} else {
+			keyIdx = rng.Intn(*keySpace)
+		}
+		jobs <- openJob{
+			intended: intended,
+			key:      fmt.Sprintf("key-%d", keyIdx),
+			read:     rng.Float64() < *readRatio,
+			value:    fmt.Sprintf("val-%d", i),
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	fmt.Printf("open-loop: offered %d ops over %v (target %d ops/sec)\n",
+		total, time.Since(start).Round(time.Millisecond), *rate)
 }

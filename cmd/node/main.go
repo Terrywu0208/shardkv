@@ -8,6 +8,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Terrywu0208/shardkv/internal/kv"
+	"github.com/Terrywu0208/shardkv/internal/metrics"
 	"github.com/Terrywu0208/shardkv/internal/paxos"
 	"github.com/Terrywu0208/shardkv/internal/server"
 	"github.com/Terrywu0208/shardkv/internal/wal"
@@ -27,6 +29,8 @@ func main() {
 	data := flag.String("data", "", "data directory for the WAL (default: temp dir)")
 	batchWindow := flag.Duration("batch-window", 2*time.Millisecond, "leader batching window (0 disables)")
 	leaseReads := flag.Bool("lease-reads", true, "serve linearizable reads from the leader lease")
+	metricsAddr := flag.String("metrics-addr", "", "if set, serve Prometheus metrics on /metrics and health on /healthz at this address")
+	snapshotEvery := flag.Int("snapshot-every", 1000, "snapshot + compact the log after this many applied entries (0 disables)")
 	flag.Parse()
 
 	peerList := strings.Split(*peers, ",")
@@ -41,21 +45,38 @@ func main() {
 			panic(err)
 		}
 	}
-	w, records, err := wal.Open(dir)
+	w, snap, records, err := wal.OpenWithSnapshot(dir)
 	if err != nil {
 		panic(err)
 	}
 	store := kv.NewStore()
-	node := paxos.NewNode(*id, peerList, store, w, paxos.DefaultConfig())
+	pcfg := paxos.DefaultConfig()
+	pcfg.SnapshotEvery = *snapshotEvery
+	node := paxos.NewNode(*id, peerList, store, w, pcfg)
+	if snap != nil {
+		node.LoadSnapshot(snap.UpTo, snap.State)
+	}
 	node.LoadRecovered(records)
-	_ = server.New(node, store, server.Options{
+	reg := metrics.New()
+	node.SetMetrics(reg)
+	srv := server.New(node, store, server.Options{
 		BatchWindow: *batchWindow, BatchMax: 128, LeaseReads: *leaseReads,
 	})
+	srv.SetMetrics(reg)
 	if err := node.Start(*addr); err != nil {
 		panic(err)
 	}
-	fmt.Printf("shardkv node %d listening on %s (data: %s, recovered %d entries)\n",
-		*id, *addr, dir, len(records))
+	if *metricsAddr != "" {
+		go func() {
+			_ = http.ListenAndServe(*metricsAddr, reg.Handler())
+		}()
+	}
+	snapNote := ""
+	if snap != nil {
+		snapNote = fmt.Sprintf(", snapshot at slot %d", snap.UpTo)
+	}
+	fmt.Printf("shardkv node %d listening on %s (data: %s, recovered %d entries%s)\n",
+		*id, *addr, dir, len(records), snapNote)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

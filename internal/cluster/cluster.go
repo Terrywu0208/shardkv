@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/Terrywu0208/shardkv/internal/kv"
+	"github.com/Terrywu0208/shardkv/internal/metrics"
 	"github.com/Terrywu0208/shardkv/internal/paxos"
 	"github.com/Terrywu0208/shardkv/internal/server"
 	"github.com/Terrywu0208/shardkv/internal/wal"
@@ -40,6 +41,9 @@ type Group struct {
 	Stores  []*kv.Store
 	dirs    []string
 	opts    server.Options
+	pcfg    paxos.Config
+	wals    []*wal.WAL
+	Metrics []*metrics.Registry // per-replica metrics registries
 	mu      sync.Mutex
 	alive   []bool
 }
@@ -48,8 +52,14 @@ type Group struct {
 // needed). Directories persist across StopNode/StartNode of the same Group,
 // which is what makes crash-restart recovery testable.
 func StartGroup(n int, root string, opts server.Options) (*Group, error) {
+	return StartGroupCfg(n, root, opts, paxos.DefaultConfig())
+}
+
+// StartGroupCfg is StartGroup with an explicit Paxos config (tests use it to
+// shrink the snapshot interval so compaction is exercised quickly).
+func StartGroupCfg(n int, root string, opts server.Options, pcfg paxos.Config) (*Group, error) {
 	addrs := allocPorts(n)
-	g := &Group{Addrs: addrs, opts: opts, alive: make([]bool, n)}
+	g := &Group{Addrs: addrs, opts: opts, pcfg: pcfg, alive: make([]bool, n), wals: make([]*wal.WAL, n)}
 	for i := 0; i < n; i++ {
 		dir := filepath.Join(root, fmt.Sprintf("node%d", i))
 		g.dirs = append(g.dirs, dir)
@@ -61,14 +71,25 @@ func StartGroup(n int, root string, opts server.Options) (*Group, error) {
 }
 
 func (g *Group) startNode(i int) error {
-	w, records, err := wal.Open(g.dirs[i])
+	w, snap, records, err := wal.OpenWithSnapshot(g.dirs[i])
 	if err != nil {
 		return err
 	}
 	store := kv.NewStore()
-	node := paxos.NewNode(i, g.Addrs, store, w, paxos.DefaultConfig())
+	node := paxos.NewNode(i, g.Addrs, store, w, g.pcfg)
+	if snap != nil {
+		node.LoadSnapshot(snap.UpTo, snap.State)
+	}
 	node.LoadRecovered(records)
+	g.wals[i] = w
+	reg := metrics.New()
+	node.SetMetrics(reg)
 	srv := server.New(node, store, g.opts)
+	srv.SetMetrics(reg)
+	for len(g.Metrics) < len(g.Addrs) {
+		g.Metrics = append(g.Metrics, nil)
+	}
+	g.Metrics[i] = reg
 	if err := node.Start(g.Addrs[i]); err != nil {
 		return err
 	}
@@ -102,6 +123,10 @@ func (g *Group) StopNode(i int) {
 	}
 	g.Servers[i].Close()
 	g.Nodes[i].Stop()
+	if g.wals[i] != nil {
+		g.wals[i].Close()
+		g.wals[i] = nil
+	}
 	g.alive[i] = false
 }
 

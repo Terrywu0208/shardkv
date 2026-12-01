@@ -7,6 +7,8 @@
 package kv
 
 import (
+	"bytes"
+	"encoding/gob"
 	"fmt"
 	"sort"
 	"sync"
@@ -211,6 +213,70 @@ func (s *Store) applyTxnAbort(c Command) Result {
 		p.done = "aborted"
 	}
 	return Result{Already: p.done}
+}
+
+// --- Snapshotting (used by log compaction in the paxos layer) ---
+
+type sessionState struct {
+	Seq    int64
+	Result Result
+}
+
+type preparedState struct {
+	Keys   []string
+	Values map[string]string
+	Done   string
+}
+
+type storeState struct {
+	Data     map[string]string
+	Sessions map[string]sessionState
+	Locks    map[string]string
+	Prepared map[string]preparedState
+}
+
+// ExportState serialises the full state machine state (data, exactly-once
+// sessions, transaction locks and prepared transactions) for a snapshot.
+func (s *Store) ExportState() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := storeState{
+		Data:     s.data,
+		Locks:    s.locks,
+		Sessions: make(map[string]sessionState, len(s.sessions)),
+		Prepared: make(map[string]preparedState, len(s.prepared)),
+	}
+	for k, v := range s.sessions {
+		st.Sessions[k] = sessionState{Seq: v.seq, Result: v.result}
+	}
+	for k, v := range s.prepared {
+		st.Prepared[k] = preparedState{Keys: v.keys, Values: v.values, Done: v.done}
+	}
+	var buf bytes.Buffer
+	err := gob.NewEncoder(&buf).Encode(st)
+	return buf.Bytes(), err
+}
+
+// ImportState replaces the store's state with a previously exported
+// snapshot. The store must not be applying commands concurrently.
+func (s *Store) ImportState(b []byte) error {
+	var st storeState
+	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&st); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data = st.Data
+	s.locks = st.Locks
+	s.sessions = make(map[string]*session, len(st.Sessions))
+	for k, v := range st.Sessions {
+		s.sessions[k] = &session{seq: v.Seq, result: v.Result}
+	}
+	s.prepared = make(map[string]*preparedTxn, len(st.Prepared))
+	for k, v := range st.Prepared {
+		s.prepared[k] = &preparedTxn{keys: v.Keys, values: v.Values, done: v.Done}
+	}
+	return nil
 }
 
 // GetLocal reads the current applied state without going through the log.

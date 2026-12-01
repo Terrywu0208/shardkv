@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Terrywu0208/shardkv/internal/kv"
+	"github.com/Terrywu0208/shardkv/internal/metrics"
 	"github.com/Terrywu0208/shardkv/internal/wal"
 )
 
@@ -46,6 +47,10 @@ type PrepareResp struct {
 	OK       bool
 	Promised int64
 	Accepted []Entry // all accepted entries the acceptor holds
+	// SnapshotUpTo tells the candidate how far this acceptor has compacted;
+	// a candidate behind that point must catch up via InstallSnapshot
+	// before it may lead (the intervening entries no longer exist).
+	SnapshotUpTo int
 }
 
 type AcceptReq struct {
@@ -69,6 +74,18 @@ type CommitResp struct {
 	CommitIdx      int
 }
 
+type SnapshotReq struct {
+	Ballot    int64
+	LeaderID  int
+	UpTo      int    // snapshot covers log slots <= UpTo
+	State     []byte // serialised state machine state
+	CommitIdx int
+}
+type SnapshotResp struct {
+	OK         bool
+	AppliedIdx int
+}
+
 var ErrNotLeader = errors.New("not leader")
 
 // Config tunes a Node.
@@ -76,6 +93,9 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	ElectionTimeout   time.Duration // base; jittered per node
 	LeaseDuration     time.Duration
+	// SnapshotEvery triggers a state snapshot + log truncation after this
+	// many newly applied entries (0 disables compaction).
+	SnapshotEvery int
 }
 
 func DefaultConfig() Config {
@@ -83,6 +103,7 @@ func DefaultConfig() Config {
 		HeartbeatInterval: 50 * time.Millisecond,
 		ElectionTimeout:   300 * time.Millisecond,
 		LeaseDuration:     250 * time.Millisecond,
+		SnapshotEvery:     1000,
 	}
 }
 
@@ -106,6 +127,11 @@ type Node struct {
 	commitIdx  int
 	appliedIdx int
 	results    map[int][]kv.Result
+
+	snapshotUpTo      int    // log slots <= this are compacted into a snapshot
+	lastSnapshotState []byte // serialised state at snapshotUpTo (for followers)
+
+	metrics *metrics.Registry // optional; set via SetMetrics
 
 	isLeader   bool
 	myBallot   int64
@@ -144,6 +170,49 @@ func (n *Node) LoadRecovered(records []wal.Record) {
 			}
 		}
 	}
+}
+
+// LoadSnapshot installs a persisted snapshot before Start: the state machine
+// is restored and slots up to upTo are treated as committed and applied.
+func (n *Node) LoadSnapshot(upTo int, state []byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err := n.store.ImportState(state); err != nil {
+		panic(fmt.Sprintf("load snapshot: %v", err))
+	}
+	n.snapshotUpTo = upTo
+	n.lastSnapshotState = state
+	n.commitIdx = upTo
+	n.appliedIdx = upTo
+	if n.nextSlot <= upTo {
+		n.nextSlot = upTo + 1
+	}
+}
+
+// SetMetrics attaches a metrics registry (observability). Optional.
+func (n *Node) SetMetrics(m *metrics.Registry) { n.metrics = m }
+
+func (n *Node) mInc(name string) {
+	if n.metrics != nil {
+		n.metrics.Inc(name)
+	}
+}
+func (n *Node) mAdd(name string, v int64) {
+	if n.metrics != nil {
+		n.metrics.Add(name, v)
+	}
+}
+func (n *Node) mGauge(name string, v int64) {
+	if n.metrics != nil {
+		n.metrics.SetGauge(name, v)
+	}
+}
+
+// SnapshotUpTo reports how far log compaction has progressed.
+func (n *Node) SnapshotUpTo() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.snapshotUpTo
 }
 
 // Start begins serving RPCs and running the election/heartbeat loops.
@@ -238,6 +307,8 @@ func (n *Node) call(peer int, method string, args, reply any) error {
 			return n.handleAccept(args.(*AcceptReq), reply.(*AcceptResp))
 		case "Paxos.Commit":
 			return n.handleCommit(args.(*CommitReq), reply.(*CommitResp))
+		case "Paxos.InstallSnapshot":
+			return n.handleInstallSnapshot(args.(*SnapshotReq), reply.(*SnapshotResp))
 		}
 		return fmt.Errorf("unknown local method %s", method)
 	}
@@ -279,6 +350,55 @@ func (r *paxosRPC) Accept(req *AcceptReq, resp *AcceptResp) error {
 func (r *paxosRPC) Commit(req *CommitReq, resp *CommitResp) error {
 	return r.n.handleCommit(req, resp)
 }
+func (r *paxosRPC) InstallSnapshot(req *SnapshotReq, resp *SnapshotResp) error {
+	return r.n.handleInstallSnapshot(req, resp)
+}
+
+func (n *Node) handleInstallSnapshot(req *SnapshotReq, resp *SnapshotResp) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if req.Ballot < n.promised {
+		resp.OK = false
+		return nil
+	}
+	n.promised = req.Ballot
+	n.leaderID = req.LeaderID
+	n.lastHeard = time.Now()
+	if req.LeaderID != n.id {
+		n.isLeader = false
+	}
+	if req.UpTo <= n.appliedIdx {
+		resp.OK = true
+		resp.AppliedIdx = n.appliedIdx
+		return nil
+	}
+	if err := n.store.ImportState(req.State); err != nil {
+		return err
+	}
+	for slot := range n.log {
+		if slot <= req.UpTo {
+			delete(n.log, slot)
+		}
+	}
+	n.snapshotUpTo = req.UpTo
+	n.lastSnapshotState = req.State
+	n.appliedIdx = req.UpTo
+	if req.CommitIdx > n.commitIdx {
+		n.commitIdx = req.CommitIdx
+	}
+	if n.commitIdx < n.appliedIdx {
+		n.commitIdx = n.appliedIdx
+	}
+	if n.wal != nil {
+		_ = n.wal.Snapshot(req.State, req.UpTo)
+	}
+	n.mInc("shardkv_snapshots_received_total")
+	n.mGauge("shardkv_snapshot_up_to", int64(req.UpTo))
+	n.cond.Broadcast()
+	resp.OK = true
+	resp.AppliedIdx = n.appliedIdx
+	return nil
+}
 
 func (n *Node) handlePrepare(req *PrepareReq, resp *PrepareResp) error {
 	n.mu.Lock()
@@ -292,6 +412,7 @@ func (n *Node) handlePrepare(req *PrepareReq, resp *PrepareResp) error {
 	n.isLeader = false
 	resp.OK = true
 	resp.Promised = n.promised
+	resp.SnapshotUpTo = n.snapshotUpTo
 	for _, e := range n.log {
 		resp.Accepted = append(resp.Accepted, *e)
 	}
@@ -371,8 +492,53 @@ func (n *Node) applyLocked() {
 		}
 		n.results[slot] = res
 		n.appliedIdx = slot
+		n.mAdd("shardkv_entries_applied_total", 1)
+		n.mAdd("shardkv_commands_applied_total", int64(len(e.Cmds)))
 	}
+	n.mGauge("shardkv_applied_index", int64(n.appliedIdx))
+	n.mGauge("shardkv_commit_index", int64(n.commitIdx))
 	n.cond.Broadcast()
+	if n.cfg.SnapshotEvery > 0 && n.appliedIdx-n.snapshotUpTo >= n.cfg.SnapshotEvery {
+		n.snapshotLocked()
+	}
+}
+
+// snapshotLocked compacts the log up to the applied index: it exports the
+// state machine, persists snapshot + truncation through the WAL, and drops
+// in-memory entries and stale results. Caller holds mu. Results are dropped
+// only up to the *previous* snapshot point, so a Propose waiter for a recent
+// slot can never lose its result to compaction.
+func (n *Node) snapshotLocked() {
+	state, err := n.store.ExportState()
+	if err != nil {
+		return
+	}
+	prev := n.snapshotUpTo
+	upTo := n.appliedIdx
+	if n.wal != nil {
+		if err := n.wal.Snapshot(state, upTo); err != nil {
+			return
+		}
+	}
+	for slot := range n.log {
+		if slot <= upTo {
+			delete(n.log, slot)
+		}
+	}
+	for slot := range n.results {
+		if slot <= prev {
+			delete(n.results, slot)
+		}
+	}
+	for slot := range n.chosen {
+		if slot <= upTo {
+			delete(n.chosen, slot)
+		}
+	}
+	n.snapshotUpTo = upTo
+	n.lastSnapshotState = state
+	n.mInc("shardkv_snapshots_total")
+	n.mGauge("shardkv_snapshot_up_to", int64(upTo))
 }
 
 // --- Leader election ---
@@ -398,6 +564,7 @@ func (n *Node) electionLoop() {
 }
 
 func (n *Node) startElection() {
+	n.mInc("shardkv_elections_started_total")
 	n.mu.Lock()
 	term := ballotTerm(n.promised) + 1
 	ballot := Ballot(term, n.id)
@@ -406,6 +573,7 @@ func (n *Node) startElection() {
 
 	oks := 1 // self
 	accepted := map[int]Entry{}
+	maxSnapshotSeen := 0
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for p := range n.peers {
@@ -414,6 +582,7 @@ func (n *Node) startElection() {
 			for _, e := range n.log {
 				accepted[e.Slot] = *e
 			}
+			maxSnapshotSeen = n.snapshotUpTo
 			n.mu.Unlock()
 			continue
 		}
@@ -424,6 +593,9 @@ func (n *Node) startElection() {
 			if err := n.call(p, "Paxos.Prepare", &PrepareReq{Ballot: ballot, From: n.id}, resp); err == nil && resp.OK {
 				mu.Lock()
 				oks++
+				if resp.SnapshotUpTo > maxSnapshotSeen {
+					maxSnapshotSeen = resp.SnapshotUpTo
+				}
 				for _, e := range resp.Accepted {
 					if cur, exists := accepted[e.Slot]; !exists || e.Ballot > cur.Ballot {
 						accepted[e.Slot] = e
@@ -437,6 +609,16 @@ func (n *Node) startElection() {
 	if oks < n.majority() {
 		return
 	}
+	// If a majority member has compacted beyond our applied index, the
+	// entries we are missing no longer exist anywhere we can fetch them as
+	// log entries. Abdicate: stay follower and let the current leader push
+	// its snapshot to us via InstallSnapshot.
+	n.mu.Lock()
+	behind := maxSnapshotSeen > n.appliedIdx
+	n.mu.Unlock()
+	if behind {
+		return
+	}
 	// Adopt the highest-ballot value per slot and re-propose to commit them.
 	n.mu.Lock()
 	maxSlot := 0
@@ -448,6 +630,7 @@ func (n *Node) startElection() {
 		}
 	}
 	n.isLeader = true
+	n.mInc("shardkv_elections_won_total")
 	n.myBallot = ballot
 	n.leaderID = n.id
 	n.lastMajAck = time.Now()
@@ -524,6 +707,19 @@ func (n *Node) broadcastCommit() {
 				mu.Lock()
 				acks++
 				mu.Unlock()
+				// If the follower fell behind the compaction point, its
+				// missing entries no longer exist: send the snapshot.
+				n.mu.Lock()
+				snapUpTo, snapState := n.snapshotUpTo, n.lastSnapshotState
+				n.mu.Unlock()
+				if resp.LastContiguous < snapUpTo && snapState != nil {
+					sr := &SnapshotResp{}
+					_ = n.call(p, "Paxos.InstallSnapshot", &SnapshotReq{
+						Ballot: ballot, LeaderID: n.id, UpTo: snapUpTo,
+						State: snapState, CommitIdx: commit,
+					}, sr)
+					return
+				}
 				// Backfill missing entries.
 				for slot := resp.LastContiguous + 1; slot <= commit; slot++ {
 					n.mu.Lock()
@@ -619,6 +815,8 @@ func (n *Node) Propose(cmds []kv.Command) ([]kv.Result, error) {
 	}
 	slot := n.nextSlot
 	n.nextSlot++
+	n.mInc("shardkv_proposals_total")
+	n.mAdd("shardkv_commands_proposed_total", int64(len(cmds)))
 	ballot := n.myBallot
 	e := Entry{Slot: slot, Ballot: ballot, Cmds: cmds}
 	cp := e

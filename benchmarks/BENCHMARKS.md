@@ -79,21 +79,54 @@ successful write through the new leader), 3 trials:
 Consistent with the 300 ms election timeout plus jitter and one consensus
 round for the first post-election write.
 
-## 5. Correctness evidence
+## 5. Open-loop load and coordinated omission
+
+Sections 1–4 use a closed-loop harness: each client issues its next request
+only after the previous one completes. That model silently throttles itself
+when the system slows down — the classic coordinated-omission problem — so
+its tail latencies are optimistic. The harness also supports an open-loop
+mode (`-open-loop-rate`) that offers load at a fixed rate and measures
+latency from each request's *intended* send time, queueing included.
+
+Same workload as §1 (50/50, batching 2 ms, 16,000 ops), measured
+2026-12-01 on the same host:
+
+| Mode | Offered load | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| Closed-loop, 32 clients | self-paced (≈8.5k ops/s achieved) | 3.34 ms | 6.03 ms | 10.6 ms | — |
+| Open-loop | 8,000 ops/s | 3.17 ms | 6.12 ms | 8.91 ms | 14.1 ms |
+| Open-loop | 20,000 ops/s | 476 ms | 822 ms | 849 ms | 856 ms |
+
+Readings: at 8k ops/s offered — just under the system's capacity — open-
+and closed-loop agree, which cross-validates both harnesses. At 20k ops/s
+offered, the system is saturated and requests queue for ~0.5 s; the
+closed-loop harness *cannot show this* because it would simply slow its
+own offering rate and keep reporting ~3 ms. Any latency claim for a loaded
+system should therefore come from the open-loop numbers at a stated
+offered rate.
+
+## 6. Correctness evidence
 
 - `go test ./...` — unit tests for the state machine (exactly-once dedup,
   transaction lock/vote/commit/abort semantics) and the linearizability
   checker, plus integration tests: replication, leader failover with data
   survival, crashed-node restart and WAL catch-up, cross-shard Swap /
-  MultiPut / MultiGet.
+  MultiPut / MultiGet, log compaction with restart recovery, follower
+  catch-up via snapshot install, and metrics population.
 - The linearizability integration test records a 36-operation concurrent
   history (appends + gets over 3 keys) and verifies it with the checker in
   `internal/checker`.
+- The **chaos test** (`TestChaosLinearizability`) runs paced client traffic
+  while a separate goroutine kills and restarts a replica every ~650 ms
+  (asserted to fire at least twice, so the test cannot pass vacuously),
+  then verifies the recorded history is linearizable and that all replicas
+  converge to identical state.
 
 ## Reproducing
 
 ```sh
 go run ./cmd/bench -clients 32 -ops 500 -read-ratio 0.5 -batch-window 2ms
 go run ./cmd/bench -clients 32 -ops 500 -read-ratio 0.95 -batch-window 2ms -lease-reads
+go run ./cmd/bench -clients 32 -ops 500 -batch-window 2ms -open-loop-rate 8000
 go test ./...
 ```

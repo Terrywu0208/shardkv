@@ -15,6 +15,11 @@ cross-shard txn: coordinator (client library) drives prepare → commit/abort
                  in every involved group, through their logs
 ```
 
+Decision records for the non-obvious choices live in
+[docs/adr/](adr/): why Multi-Paxos over Raft (0001), the batching window
+trade-off including its measured low-concurrency regression (0002), and the
+client-side 2PC coordinator limitation (0003).
+
 ## Consensus: Multi-Paxos per group
 
 - Ballots are `(term, nodeID)` pairs packed into one integer. A candidate
@@ -77,13 +82,48 @@ keys stay locked until an operator (or a future in-server coordinator with
 a decision record in a group's log) aborts it. Moving coordination into a
 replica group is the top roadmap item.
 
+## Log compaction and snapshotting
+
+Every `SnapshotEvery` applied entries (default 1000), a replica exports its
+full state machine state — data, exactly-once sessions, transaction locks
+and prepared transactions — writes it as an atomically-renamed snapshot
+file, and truncates the WAL to entries after the snapshot point. Restart
+recovery is then snapshot + WAL tail instead of a full replay.
+
+A follower that was down while the leader compacted past the entries it
+missed can no longer be backfilled from the log. The commit heartbeat
+detects this (the follower's contiguous point is below the leader's
+snapshot point) and the leader pushes its snapshot with an
+`InstallSnapshot` RPC; the follower imports the state, persists the
+snapshot locally, and continues with normal backfill from there.
+
+One subtlety: a replica that is behind the compaction point must never
+become leader — its state machine is missing entries that no longer exist
+as log entries anywhere it can fetch. During Phase 1, acceptors report
+their snapshot point; a candidate that sees a higher snapshot point than
+its own applied index abdicates and waits to be caught up by
+`InstallSnapshot` from a current leader. Liveness is preserved because the
+most-current replica can always win an election and then push its snapshot
+to the rest.
+
+Applied results are reclaimed with a one-generation delay (results at or
+below the *previous* snapshot point), so a `Propose` waiter can never lose
+its result to a concurrent compaction.
+
+## Observability
+
+Each replica carries a small Prometheus-format registry (standard library
+only): client ops, lease reads, batches, proposals, commands/entries
+applied, elections started/won, snapshots taken/received, and
+applied/commit/snapshot gauges. `cmd/node -metrics-addr` serves `/metrics`
+and `/healthz` for scraping.
+
 ## What is deliberately not here (roadmap)
 
-- Log compaction / snapshotting (the log grows unboundedly; the WAL replays
-  in full on restart).
 - Dynamic shard migration and load-aware rebalancing — shard assignment is
   static (hash mod N). Online transfer with exactly-once metadata handoff is
   designed but not yet implemented.
+- Cluster membership changes (adding/removing replicas of a group online).
 - In-server transaction coordinator (see above).
 - Multi-host benchmark numbers (the compose file runs a real multi-process
   deployment; the published numbers are loopback, single-host).
